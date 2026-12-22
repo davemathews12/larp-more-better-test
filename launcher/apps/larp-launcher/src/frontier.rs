@@ -446,6 +446,7 @@ pub fn is_16_10(res: &str) -> bool {
 ///   clamp to the largest inscribed 16:9 standard mode.
 /// - On `series_s`, 16:10 and ultrawide (`w * 9 > h * 16`) clamp to the largest inscribed 16:9
 ///   standard mode at or below `2560x1440`.
+/// - Panels a few pixels off 16:9 (`1366x768`, `1360x768`) clamp the same way on either console.
 pub fn clamp_match_monitor(screen: &str, series_s: bool) -> String {
     let Some((w, h)) = parse_resolution(screen) else {
         return screen.trim().to_string();
@@ -463,7 +464,8 @@ pub fn clamp_match_monitor(screen: &str, series_s: bool) -> String {
         return format!("{w}x{h}");
     }
     let is_uw = w * 9 > h * 16;
-    if is_16_10_mode || (series_s && is_uw) {
+    let nearly_16_9 = w * 9 != h * 16 && (w * 9).abs_diff(h * 16) * 100 < h * 16;
+    if is_16_10_mode || nearly_16_9 || (series_s && is_uw) {
         let cap_w = if series_s && is_uw { w.min(2560) } else { w };
         let cap_h = if series_s && is_uw { h.min(1440) } else { h };
         if let Some(&(_, _, mode)) = STANDARD_16_9
@@ -2391,6 +2393,11 @@ mod tests {
         // Ultrawide must NEVER leak onto Series S!
         assert_eq!(clamp_match_monitor("3440x1440", true), "2560x1440");
         assert_eq!(clamp_match_monitor("2560x1080", true), "1920x1080");
+        for series_s in [false, true] {
+            assert_eq!(clamp_match_monitor("1366x768", series_s), "1280x720");
+            assert_eq!(clamp_match_monitor("1360x768", series_s), "1280x720");
+            assert_eq!(clamp_match_monitor("1600x900", series_s), "1600x900");
+        }
     }
 
     #[test]
