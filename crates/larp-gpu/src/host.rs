@@ -2594,23 +2594,66 @@ pub(crate) fn host() -> Option<&'static Host> {
     host_init()
 }
 
+thread_local! {
+    /// Whether this thread is in [`make_once`].
+    static MAKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The value of `cell`, made with `make` the first time. `None` where `make` itself asks for it
+/// again: `OnceLock` would wait there for the thread that is waiting, for ever and with nothing
+/// in the log (#591).
+fn make_once<T>(cell: &OnceLock<Option<T>>, make: impl FnOnce() -> Option<T>) -> Option<&T> {
+    struct Made;
+    impl Drop for Made {
+        fn drop(&mut self) {
+            MAKING.set(false);
+        }
+    }
+    if MAKING.get() {
+        tracing::warn!("host device: asked for while it is being made; that caller goes on without it");
+        return None;
+    }
+    cell.get_or_init(|| {
+        MAKING.set(true);
+        let _made = Made;
+        make()
+    })
+    .as_ref()
+}
+
+#[cfg(test)]
+#[test]
+fn asking_for_the_host_while_it_is_made_does_not_wait_for_ever() {
+    let (sent, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let cell: OnceLock<Option<u32>> = OnceLock::new();
+        let mut inner = Some(&0);
+        let made = make_once(&cell, || {
+            inner = make_once(&cell, || Some(1)).map(|_| &1);
+            Some(2)
+        });
+        let again = make_once(&cell, || Some(3));
+        let _ = sent.send((inner.copied(), made.copied(), again.copied(), MAKING.get()));
+    });
+    let got = done.recv_timeout(std::time::Duration::from_secs(20));
+    assert_eq!(got, Ok((None, Some(2), Some(2), false)));
+}
+
 #[cold]
 #[inline(never)]
 fn host_init() -> Option<&'static Host> {
-    let host = HOST
-        .get_or_init(|| match create() {
-            Ok(host) => {
-                bench_frame_v4::ensure_armed();
-                crate::ownedslab::log_mode();
-                Some(host)
-            }
-            Err(e) => {
-                larp_shader::emit::sites::set_host_rt(false, false, false);
-                tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
-                None
-            }
-        })
-        .as_ref()?;
+    let host = make_once(&HOST, || match create() {
+        Ok(host) => {
+            bench_frame_v4::ensure_armed();
+            crate::ownedslab::log_mode();
+            Some(host)
+        }
+        Err(e) => {
+            larp_shader::emit::sites::set_host_rt(false, false, false);
+            tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+            None
+        }
+    })?;
     crate::untile_sw4kb::warm(host);
     crate::cardmem::trim::start();
     Some(host)
