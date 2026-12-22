@@ -157,6 +157,7 @@ The bundled launchers clear unknown inherited `LARP_*` variables and keep allowl
 | `LARP_INFLATE_CACHE_MB` | `0..2048` (MiB) | `0` below 15,360 MiB, `192` through 32 GiB, `512` above 32 GiB, `768` at 48 GiB or more | Decoded DirectStorage zlib cache. At 16 GiB, Auto uses the engine's 192 MiB tier and Low RAM uses 0. |
 | `LARP_XMEM_LAZY_COMMIT` | `0`, `1` | `1` | Reserves section-backed memory and commits mapped views on demand. |
 | `LARP_DEEP_BARRIERS` | `0`, `1` | `1` | Narrows D3D12 Enhanced Barrier synchronization and access scopes. |
+| `LARP_RT_ULTRA` | `off`, `auto`, `crisp`, `max`, `raw`, `rr`, `gi` | `off` | Live ray tracing presets. `gi` shortens the history of global illumination and local shadows only, so light and shadow trail less behind what moves. It adds no rays and leaves reflections alone; the picture can be noisier. `auto` is `crisp`, `rr` is `raw`. |
 | `LARP_RT_OWN_COMPACTION` | `0`, `1` | Auto by adapter | Enables compaction of owned ray-tracing acceleration structures. Auto enables it on NVIDIA and leaves it off on AMD. |
 | `LARP_CARD_CLOCK` | `0`, `1` | `0` | Enables GPU queue busy-time sampling for performance reports and the overlay. |
 | `LARP_CORES` | `fast`, `free`, `title`, `spread`, `tiers` | `fast` | CPU placement policy. `tiers` opts into three-tier placement on hybrid CPUs. |
