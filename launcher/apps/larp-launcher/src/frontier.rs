@@ -440,13 +440,12 @@ pub fn is_16_10(res: &str) -> bool {
 }
 
 /// Clamp `match_monitor` (or explicit resolution on Series S) to a supported mode
-/// matching engine `crates/larp-gpu/src/monitor.rs` (commit `81990ae`):
-/// - On Series X (`!series_s`), native 16:10 outputs `1920x1200` and `2560x1600` pass through
-///   unchanged; unsupported 16:10 sizes (`2880x1800 -> 2560x1440`, `3840x2400 -> 3840x2160`)
-///   clamp to the largest inscribed 16:9 standard mode.
-/// - On `series_s`, 16:10 and ultrawide (`w * 9 > h * 16`) clamp to the largest inscribed 16:9
-///   standard mode at or below `2560x1440`.
-/// - Panels a few pixels off 16:9 (`1366x768`, `1360x768`) clamp the same way on either console.
+/// matching engine `crates/larp-gpu/src/monitor.rs`:
+/// - On Series X (`!series_s`), native 16:10 outputs `1920x1200` and `2560x1600` and ultrawide
+///   (`w * 9 > h * 16`) pass through unchanged.
+/// - Everything else, and ultrawide on `series_s` at or below `2560x1440`, is the largest
+///   inscribed 16:9 standard mode: the title has no other (`5120x2880 -> 3840x2160`,
+///   `2880x1800 -> 2560x1440`, `1366x768 -> 1280x720`).
 pub fn clamp_match_monitor(screen: &str, series_s: bool) -> String {
     let Some((w, h)) = parse_resolution(screen) else {
         return screen.trim().to_string();
@@ -458,25 +457,22 @@ pub fn clamp_match_monitor(screen: &str, series_s: bool) -> String {
         (1664, 936, "1664x936"),
         (1280, 720, "1280x720"),
     ];
-    let is_16_10_mode = w * 10 == h * 16;
     let is_native_16_10 = matches!((w, h), (1920, 1200) | (2560, 1600));
-    if !series_s && is_native_16_10 {
+    let is_uw = w * 9 > h * 16;
+    let nearly_16_9 = (w * 9).abs_diff(h * 16) * 100 < h * 16;
+    if !series_s && (is_native_16_10 || (is_uw && !nearly_16_9)) {
         return format!("{w}x{h}");
     }
-    let is_uw = w * 9 > h * 16;
-    let nearly_16_9 = w * 9 != h * 16 && (w * 9).abs_diff(h * 16) * 100 < h * 16;
-    if is_16_10_mode || nearly_16_9 || (series_s && is_uw) {
-        let cap_w = if series_s && is_uw { w.min(2560) } else { w };
-        let cap_h = if series_s && is_uw { h.min(1440) } else { h };
-        if let Some(&(_, _, mode)) = STANDARD_16_9
-            .iter()
-            .find(|&&(mw, mh, _)| mw <= cap_w && mh <= cap_h)
-        {
-            return mode.to_string();
-        }
-        return "1280x720".to_string();
-    }
-    format!("{w}x{h}")
+    let (cap_w, cap_h) = if series_s && is_uw {
+        (w.min(2560), h.min(1440))
+    } else {
+        (w, h)
+    };
+    STANDARD_16_9
+        .iter()
+        .find(|&&(mw, mh, _)| mw <= cap_w && mh <= cap_h)
+        .map_or("1280x720", |&(_, _, mode)| mode)
+        .to_string()
 }
 
 /// The configured resolution after applying the monitor and console constraints.
@@ -2396,7 +2392,11 @@ mod tests {
         for series_s in [false, true] {
             assert_eq!(clamp_match_monitor("1366x768", series_s), "1280x720");
             assert_eq!(clamp_match_monitor("1360x768", series_s), "1280x720");
-            assert_eq!(clamp_match_monitor("1600x900", series_s), "1600x900");
+            assert_eq!(clamp_match_monitor("1600x900", series_s), "1280x720");
+            assert_eq!(clamp_match_monitor("2880x1620", series_s), "2560x1440");
+            assert_eq!(clamp_match_monitor("5120x2880", series_s), "3840x2160");
+            assert_eq!(clamp_match_monitor("5760x3240", series_s), "3840x2160");
+            assert_eq!(clamp_match_monitor("2256x1504", series_s), "1920x1080");
         }
     }
 

@@ -144,14 +144,16 @@ pub fn chosen_refresh_hz() -> Option<u32> {
     (ok && mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency)
 }
 
-/// Clamps a monitor's physical pixel resolution for `display.resolution = "match_monitor"`:
-/// - Native 16:10 outputs (`2560x1600` and `1920x1200`) pass through on Series X (`!series_s`),
-///   while other 16:10 sizes (`2880x1800 -> 2560x1440`, `3840x2400 -> 3840x2160`) and `series_s`
-///   clamp to the largest inscribed standard 16:9 mode.
-/// - On `series_s`, never leaks ultrawide (`w * 9 > h * 16`): clamps to the largest inscribed
-///   standard 16:9 mode at or below `2560x1440`.
-/// - Panels a few pixels off 16:9 (`1366x768`, `1360x768`) clamp the same way on either console:
-///   the title has no such mode and draws a smaller picture in the corner (#477).
+/// Clamps a monitor's physical pixel resolution for `display.resolution = "match_monitor"` to one
+/// the title can draw. It has five modes of its own (`STANDARD_16_9`) and takes the largest that
+/// fits any other size, which leaves the picture in a corner (#477) or, as the UI memory pool is
+/// sized for the size asked for, fails its check at `+0x247AF2D` at start.
+/// - Native 16:10 outputs (`2560x1600` and `1920x1200`) and ultrawide (`w * 9 > h * 16`) pass
+///   through on Series X (`!series_s`): they get a mode of their own.
+/// - Everything else is the largest inscribed standard 16:9 mode: other 16:10 sizes
+///   (`2880x1800 -> 2560x1440`), 3:2 and 4:3 panels, panels a few pixels off 16:9 (`1366x768`),
+///   and 16:9 sizes the title has no mode for (`5120x2880`, `2880x1620`).
+/// - On `series_s`, ultrawide clamps to at or below `2560x1440`.
 pub fn clamp_match_monitor(w: u32, h: u32, series_s: bool) -> (u32, u32) {
     if w == 0 || h == 0 {
         return (w, h);
@@ -166,19 +168,14 @@ pub fn clamp_match_monitor(w: u32, h: u32, series_s: bool) -> (u32, u32) {
         (1664, 936),
         (1280, 720),
     ];
-    let is_16_10 = u64::from(w) * 10 == u64::from(h) * 16;
-    let is_uw = u64::from(w) * 9 > u64::from(h) * 16;
     let (wide, tall) = (u64::from(w) * 9, u64::from(h) * 16);
-    let nearly_16_9 = wide != tall && wide.abs_diff(tall) * 100 < tall;
-    if is_16_10 || nearly_16_9 || (series_s && is_uw) {
-        let cap_w = if series_s && is_uw { w.min(2560) } else { w };
-        let cap_h = if series_s && is_uw { h.min(1440) } else { h };
-        if let Some(&mode) = STANDARD_16_9.iter().find(|&&(mw, mh)| mw <= cap_w && mh <= cap_h) {
-            return mode;
-        }
-        return (1280, 720);
+    let is_uw = wide > tall;
+    let nearly_16_9 = wide.abs_diff(tall) * 100 < tall;
+    if is_uw && !nearly_16_9 && !series_s {
+        return (w, h);
     }
-    (w, h)
+    let (cap_w, cap_h) = if series_s && is_uw { (w.min(2560), h.min(1440)) } else { (w, h) };
+    STANDARD_16_9.into_iter().find(|&(mw, mh)| mw <= cap_w && mh <= cap_h).unwrap_or((1280, 720))
 }
 
 /// The GDI device of the monitor the game shows on (`\\.\DISPLAY1`): the one asked for, else the primary.
@@ -234,11 +231,24 @@ mod tests {
         assert_eq!(clamp_match_monitor(3440, 1440, true), (2560, 1440));
         assert_eq!(clamp_match_monitor(5120, 1440, true), (2560, 1440));
         assert_eq!(clamp_match_monitor(2560, 1080, true), (1920, 1080));
-        // Panels a few pixels off 16:9 take the 16:9 mode inside them; exact 16:9 stays as it is.
+        // Every other size takes the largest title mode inside it.
         for series_s in [false, true] {
-            assert_eq!(clamp_match_monitor(1366, 768, series_s), (1280, 720));
-            assert_eq!(clamp_match_monitor(1360, 768, series_s), (1280, 720));
-            assert_eq!(clamp_match_monitor(1600, 900, series_s), (1600, 900));
+            for ((w, h), mode) in [
+                ((1366, 768), (1280, 720)),
+                ((1360, 768), (1280, 720)),
+                ((1600, 900), (1280, 720)),
+                ((2880, 1620), (2560, 1440)),
+                ((3200, 1800), (2560, 1440)),
+                ((3413, 1920), (2560, 1440)),
+                ((5120, 2880), (3840, 2160)),
+                ((5760, 3240), (3840, 2160)),
+                ((7680, 4320), (3840, 2160)),
+                ((2256, 1504), (1920, 1080)),
+                ((3000, 2000), (2560, 1440)),
+                ((1024, 768), (1280, 720)),
+            ] {
+                assert_eq!(clamp_match_monitor(w, h, series_s), mode, "{w}x{h}");
+            }
         }
     }
 }
