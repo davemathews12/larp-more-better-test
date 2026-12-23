@@ -286,6 +286,9 @@ struct SlabPool<B> {
     /// without missing out-of-order late enqueues (where `Drop` sampled a smaller fence
     /// value before acquiring the pool lock).
     min_retired_at: u64,
+    /// Queue entries [`SlabPool::drain_retired`] has looked at.
+    #[cfg(test)]
+    pops: u64,
 }
 
 impl<B> SlabPool<B> {
@@ -295,6 +298,8 @@ impl<B> SlabPool<B> {
             slabs: BTreeMap::new(),
             retired: VecDeque::new(),
             min_retired_at: u64::MAX,
+            #[cfg(test)]
+            pops: 0,
         }
     }
 
@@ -316,6 +321,10 @@ impl<B> SlabPool<B> {
         let mut next_min = u64::MAX;
         for _ in 0..self.retired.len() {
             let item = self.retired.pop_front().expect("queued direct slab slice");
+            #[cfg(test)]
+            {
+                self.pops += 1;
+            }
             if !item.ready(finished) {
                 if item.retired_at < next_min {
                     next_min = item.retired_at;
@@ -1264,7 +1273,9 @@ mod tests {
         let mut cur_offset = 2 * ALIGN;
         for _ in 0..128 {
             pool.retire(Retired { slab_id, offset: cur_offset, len: ALIGN, retired_at: 9, reusable: true });
+            let pops = pool.pops;
             pool.drain_retired(8, &mut dropped);
+            assert_eq!(pool.pops, pops, "nothing can be ready below the minimum: the queue is not walked");
             assert_eq!(pool.min_retired_at, 9);
             pool.drain_retired(9, &mut dropped);
             assert!(pool.retired.is_empty());
