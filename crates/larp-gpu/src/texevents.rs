@@ -1611,8 +1611,50 @@ fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
 /// One event at a time: its registry decision, host texture and upload.
 static EVENT: Mutex<()> = Mutex::new(());
 
+/// A thread's buffer for [`with_runs`]. One read of a giant texture must not
+/// pin 16-64 MiB for good, but the next one often follows within a frame or
+/// two while the world streams in, and a fresh buffer has to be zeroed and
+/// faulted in whole. So it is cut down by the first small read after the
+/// giant ones have stopped.
+struct ReadBuffer {
+    bytes: Vec<u8>,
+    large_at: Option<std::time::Instant>,
+}
+
+impl ReadBuffer {
+    /// What a thread always keeps.
+    const KEEP: usize = 4 << 20;
+    /// How long after the last larger read the rest is kept.
+    const LARGE_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+
+    const fn new() -> Self {
+        Self { bytes: Vec::new(), large_at: None }
+    }
+
+    fn of(&mut self, size: usize) -> &mut [u8] {
+        if self.bytes.len() < size {
+            self.bytes.resize(size, 0);
+        }
+        &mut self.bytes[..size]
+    }
+
+    /// After a read of `size` bytes.
+    fn settle(&mut self, size: usize, now: impl FnOnce() -> std::time::Instant) {
+        if self.bytes.capacity() <= Self::KEEP {
+            return;
+        }
+        let now = now();
+        if size > Self::KEEP {
+            self.large_at = Some(now);
+        } else if self.large_at.is_none_or(|at| now.saturating_duration_since(at) >= Self::LARGE_IDLE) {
+            self.bytes.truncate(Self::KEEP);
+            self.bytes.shrink_to(Self::KEEP);
+        }
+    }
+}
+
 thread_local! {
-    static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static READ: std::cell::RefCell<ReadBuffer> = const { std::cell::RefCell::new(ReadBuffer::new()) };
 }
 
 /// Who reads title memory through [`with_runs`] (counted apart where pages
@@ -1638,10 +1680,7 @@ enum Reader {
 fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, f: impl FnOnce(&[u8]) -> R) -> (R, u64) {
     READ.with(|read| {
         let mut read = read.borrow_mut();
-        if read.len() < size {
-            read.resize(size, 0);
-        }
-        let bytes = &mut read[..size];
+        let bytes = read.of(size);
         let mut missing = 0;
         for &(at, len) in runs {
             let (at, len) = (at as usize, len as usize);
@@ -1659,13 +1698,7 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             }
         }
         let out = f(bytes);
-        // Avoid permanently pinning multi-MiB spikes in every thread's TLS after
-        // reading giant textures (16-64 MiB), while keeping <= 4 MiB hot.
-        const READ_TLS_KEEP: usize = 4 << 20;
-        if read.capacity() > READ_TLS_KEEP {
-            read.clear();
-            read.shrink_to_fit();
-        }
+        read.settle(size, std::time::Instant::now);
         (out, missing)
     })
 }
@@ -7377,4 +7410,44 @@ fn same_placed_record_promotes_live_and_staged_srvs_twice() {
             previous = Some(taken.index());
         }
     });
+}
+
+#[cfg(test)]
+mod read_buffer_tests {
+    use super::ReadBuffer;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_run_of_large_reads_keeps_its_buffer_and_a_later_small_one_lets_it_go() {
+        let start = Instant::now();
+        let at = |s: u64| move || start + Duration::from_secs(s);
+        let large = 4 * ReadBuffer::KEEP;
+        let mut read = ReadBuffer::new();
+
+        read.of(large).fill(7);
+        read.settle(large, at(0));
+        let first = read.bytes.as_ptr();
+        for s in 1..=20 {
+            assert!(read.of(large).iter().all(|&b| b == 7), "not zeroed again");
+            read.settle(large, at(s));
+            read.of(4096);
+            read.settle(4096, at(s));
+            assert_eq!(read.bytes.as_ptr(), first, "not allocated again");
+        }
+
+        read.of(4096);
+        read.settle(4096, at(29));
+        assert!(read.bytes.capacity() >= large, "kept for ten seconds");
+        read.of(4096);
+        read.settle(4096, at(30));
+        assert!(read.bytes.capacity() < 2 * ReadBuffer::KEEP, "then let go");
+        assert_eq!(read.bytes.len(), ReadBuffer::KEEP);
+    }
+
+    #[test]
+    fn small_reads_do_not_ask_for_the_time() {
+        let mut read = ReadBuffer::new();
+        read.of(4096);
+        read.settle(4096, || panic!("no clock for a small buffer"));
+    }
 }
