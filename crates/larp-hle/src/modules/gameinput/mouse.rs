@@ -676,7 +676,8 @@ struct Bindings {
     /// Held: walk (the left stick shortened to `walk_scale`). None unless
     /// `walk` in controls.ini or `LARP_WALK_KEY` names keys.
     walk_vks: Vec<u8>,
-    /// Held while driving (`keyboard_driving`): sounds the horn (presses LS). None by default.
+    /// Held while driving (`keyboard_driving`): the horn and nitrous (presses LS).
+    /// Without one in the file, [`Bindings::horn_by_default`].
     horn_vks: Vec<u8>,
     /// Held while driving: radio / vehicle menu (presses D-pad Left). None by default.
     radio_vks: Vec<u8>,
@@ -932,6 +933,50 @@ impl Bindings {
         self.vehicle_throttle.iter().chain(&self.vehicle_brake).copied()
     }
 
+    /// The horn key where the file names none: at the wheel Shift and Ctrl
+    /// lean and press nothing else, so with LS on them alone no key would
+    /// sound the horn or use nitrous (#619). G, as in the presets, if the
+    /// file has it for nothing else.
+    fn horn_by_default(&self) -> Vec<u8> {
+        const G: u8 = b'G';
+        let ls_at_the_wheel = self
+            .buttons
+            .iter()
+            .any(|&(vk, bit)| bit == LEFT_STICK && vk != 0 && !is_lean_key(vk) && !self.vehicle_pedal_keys().any(|p| vk_matches(p, vk)));
+        let singles = [
+            self.left_trigger_vk,
+            self.right_trigger_vk,
+            self.move_up,
+            self.move_down,
+            self.move_left,
+            self.move_right,
+            self.handbrake_vk,
+            self.right_stick_mouse_vk,
+        ];
+        let taken = self
+            .buttons
+            .iter()
+            .map(|&(vk, _)| vk)
+            .chain(singles)
+            .chain(self.vehicle_pedal_keys())
+            .chain(
+                [
+                    &self.focus_vks,
+                    &self.walk_vks,
+                    &self.radio_vks,
+                    &self.headlights_vks,
+                    &self.left_drag_vks,
+                    &self.right_drag_vks,
+                    &self.partial_trigger_vks,
+                ]
+                .into_iter()
+                .flatten()
+                .copied(),
+            )
+            .any(|vk| vk == G);
+        if ls_at_the_wheel || taken { Vec::new() } else { vec![G] }
+    }
+
     fn presses_pad(&self, vk: u8, seat: SeatContext) -> bool {
         let handbrake =
             (seat.driving && !seat.cinematic && !seat.ui_or_wheel).then_some(self.handbrake_vk);
@@ -1183,7 +1228,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     let move_up = single_key(&["moveup", "move_up"], b'W');
     let move_down = single_key(&["movedown", "move_down"], b'S');
 
-    Bindings {
+    let mut bindings = Bindings {
         buttons,
         focus_vks: key_for(&["focus"], 0x14),
         left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
@@ -1221,7 +1266,11 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
             fire: optional_keys(&["flight_fire", "flightfire"]),
             gear: optional_keys(&["flight_gear", "flightgear"]),
         },
+    };
+    if !["horn", "input_veh_horn"].iter().any(|&name| custom.contains_key(name)) {
+        bindings.horn_vks = bindings.horn_by_default();
     }
+    bindings
 }
 
 /// Updates `key = value` inside an INI text in place while preserving comments,
@@ -4048,6 +4097,11 @@ fn any_bound_vk_held(keys: &[KeyState], mb: u32, vks: &[u8]) -> bool {
     vks.iter().any(|&vk| bound_vk_held(keys, mb, vk))
 }
 
+/// Whether `vk` is a Shift or Ctrl key, which lean at the wheel.
+fn is_lean_key(vk: u8) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3)
+}
+
 /// Whether `vk` names a mouse button (Mouse1..Mouse5), not a keyboard key.
 fn is_mouse_vk(vk: u8) -> bool {
     matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06)
@@ -4088,14 +4142,13 @@ fn eval_buttons_in_context(
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding in Cinematic Camera (Auto Drive) and whenever a
     // radial wheel or UI overlay is open (in-vehicle healing, refueling, menus, #114).
-    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
     let handbrake_active = driving_gameplay && !cinematic && cfg.handbrake_vk != 0;
     let vehicle_pedal = |vk| driving_gameplay && cfg.vehicle_pedal_keys().any(|bound| vk_matches(bound, vk));
     let mut buttons = cfg
         .buttons
         .iter()
         .filter(|&&(vk, bit)| {
-            !(driving_gameplay && lean_key(vk) && bit != B)
+            !(driving_gameplay && is_lean_key(vk) && bit != B)
                 && !(handbrake_active && vk == cfg.handbrake_vk)
                 && !vehicle_pedal(vk)
                 // Horn / radio keys do that, not their on-foot action, at the wheel.
@@ -5155,6 +5208,33 @@ mod tests {
             }
         }
         assert_ne!(build_bindings(&preset_map(Profile::Classic)), build_bindings(&HashMap::new()));
+    }
+
+    /// #619: with `keyboard_driving` and the default keys nothing pressed LS
+    /// at the wheel, which is the horn and nitrous.
+    #[test]
+    fn a_key_presses_ls_at_the_wheel_without_a_horn_key_in_the_file() {
+        let at_the_wheel = |b: &Bindings, vk: u8| eval_buttons(b, &[ks(vk)], 0, true, false, false);
+        let modern = build_bindings(&HashMap::new());
+        assert_eq!(at_the_wheel(&modern, 0x11), 0, "Ctrl leans");
+        assert_eq!(at_the_wheel(&modern, b'G'), LEFT_STICK);
+        // On foot G does nothing and Ctrl is LS, as before.
+        assert_eq!(eval_buttons(&modern, &[ks(b'G')], 0, false, false, false), 0);
+        assert_eq!(eval_buttons(&modern, &[ks(0x11)], 0, false, false, false), LEFT_STICK);
+
+        let horn = |text: &str| build_bindings(&parse_ini_text(text)).horn_vks;
+        // The file's word stands, also when it wants none.
+        assert_eq!(horn("horn = K\n"), vec![b'K']);
+        assert!(horn("horn = none\n").is_empty());
+        // LS has a key that works at the wheel already.
+        assert!(horn("crouch = K\n").is_empty());
+        assert!(horn("crouch = Ctrl, K\n").is_empty());
+        // One that is a pedal does not.
+        assert_eq!(horn("crouch = W\n"), vec![b'G']);
+        // G is taken.
+        for text in ["walk = G\n", "jump = G\n", "headlights = G\n", "handbrake = G\n", "move_left = G\n", "focus = G\n"] {
+            assert!(horn(text).is_empty(), "{text}");
+        }
     }
 
     #[test]
