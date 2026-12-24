@@ -24,7 +24,9 @@ use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW,
 };
-use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, GetCurrentThreadStackLimits, TerminateProcess,
+};
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
@@ -420,7 +422,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
         unsafe { crate::fixup_miss::report(&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
         // SAFETY: as above.
-        unsafe { report("first-chance exception", info, false) };
+        unsafe { report("first-chance exception", info, false, None) };
         // SAFETY: as above.
         if unsafe { kills(&*(*info).ExceptionRecord) } && stacks_at_kill() {
             crate::stacks::dump_stacks();
@@ -471,13 +473,99 @@ pub(crate) fn default_on(value: Option<&str>) -> bool {
 }
 
 /// For an unhandled-exception filter: reports the exception that is about
-/// to end the process, and appends it to the crash log.
+/// to end the process, and appends it to the crash log. A second one, while
+/// the first still ends the process, does not come back: see [`Ending`].
 ///
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    // SAFETY: as below, read only.
+    let code = unsafe { info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()) }.map_or(0, |r| r.ExceptionCode as u32);
+    // SAFETY: no preconditions.
+    let thread = unsafe { GetCurrentThreadId() };
+    let first = ENDING.begin(thread, code);
+    if let Some(first) = first.filter(|f| f.thread != thread) {
+        ENDING.wait_reported(first, std::time::Duration::from_secs(2));
+    }
     // SAFETY: forwarded from the caller.
-    unsafe { report("unhandled exception", info, true) };
+    unsafe { report("unhandled exception", info, true, first.map(|f| f.code)) };
+    match first {
+        None => ENDING.reported(),
+        Some(first) => {
+            larp_core::logging::flush(std::time::Duration::from_secs(2));
+            // SAFETY: ends this process, which the first crash was ending.
+            unsafe { TerminateProcess(GetCurrentProcess(), first.code) };
+        }
+    }
+}
+
+/// For a filter that had its exception's thread go on: the process does not
+/// end on it after all, so the next crash is a first one again.
+pub fn crash_went_on() {
+    ENDING.clear();
+}
+
+/// The crash that ends the process. The title's own crash reporter
+/// (breakpad) runs after ours, writes a dump and makes an upload of it in
+/// memory, on another thread: with a big dump that takes more memory than
+/// the title has and that thread asserts (`+0x22106e0`). Windows then gives
+/// the process the assertion's exit code, and the launcher and the crash
+/// log's last entry named it in place of the crash itself.
+struct Ending {
+    /// The thread that crashed first (high half) and its exception code; 0: none.
+    first: std::sync::atomic::AtomicU64,
+    /// Its report is written.
+    reported: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct First {
+    thread: u32,
+    code: u32,
+}
+
+static ENDING: Ending = Ending::new();
+
+impl Ending {
+    const fn new() -> Self {
+        Ending { first: std::sync::atomic::AtomicU64::new(0), reported: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    fn of(word: u64) -> Option<First> {
+        (word != 0).then_some(First { thread: (word >> 32) as u32, code: word as u32 })
+    }
+
+    fn first(&self) -> Option<First> {
+        Self::of(self.first.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// `None`: this crash is the first. Else the one that came before it.
+    fn begin(&self, thread: u32, code: u32) -> Option<First> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let word = u64::from(thread) << 32 | u64::from(code);
+        self.first.compare_exchange(0, word, AcqRel, Acquire).err().and_then(Self::of)
+    }
+
+    fn reported(&self) {
+        self.reported.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Lets the first crash's report get into the log before the process
+    /// ends. Not without end: its thread may have died in the report.
+    fn wait_reported(&self, first: First, most: std::time::Duration) {
+        let began = std::time::Instant::now();
+        while !self.reported.load(std::sync::atomic::Ordering::Acquire)
+            && self.first() == Some(first)
+            && began.elapsed() < most
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn clear(&self) {
+        self.reported.store(false, std::sync::atomic::Ordering::Release);
+        self.first.store(0, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
@@ -596,7 +684,7 @@ fn access_violation_detail(
 
 /// # Safety
 /// See [`report_unhandled`].
-unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
+unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, after: Option<u32>) {
     if info.is_null() {
         let text = format!("larp: {what}: null exception pointers\n");
         eprint!("{text}");
@@ -647,6 +735,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         code as u32,
         locate(at)
     ));
+    // The code of the crash the process was already ending on.
+    if let Some(first) = after {
+        line(format!(
+            "  not the cause: the process was already ending on {first:#010x}, reported before this one (often the \
+             title's own crash reporter running out of memory)"
+        ));
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,
@@ -1066,6 +1161,72 @@ fn memory_at(address: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_crash_is_kept_until_its_thread_goes_on() {
+        let ending = Ending::new();
+        assert_eq!(ending.first(), None);
+        assert_eq!(ending.begin(7, 0xC000_0005), None);
+        let first = First { thread: 7, code: 0xC000_0005 };
+        assert_eq!(ending.begin(9, 0x8000_0003), Some(first));
+        assert_eq!(ending.begin(7, 0x8000_0003), Some(first), "one inside the report of the first");
+        // Its report never comes: the wait ends all the same.
+        let began = std::time::Instant::now();
+        ending.wait_reported(first, std::time::Duration::from_millis(50));
+        assert!(began.elapsed() >= std::time::Duration::from_millis(50));
+        ending.reported();
+        ending.wait_reported(first, std::time::Duration::from_secs(60));
+        ending.clear();
+        assert_eq!(ending.begin(9, 0x8000_0003), None);
+        assert!(!ending.reported.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    const CRASH_LOG: &str = "LARP_TEST_CRASH_LOG";
+
+    /// Not a test of its own: the process that
+    /// `a_crash_reporter_that_crashes_does_not_replace_the_crash` watches.
+    #[test]
+    fn crashing_child() {
+        let Some(log) = std::env::var_os(CRASH_LOG) else { return };
+        /// The title's filter: hands the crash to a thread of its own,
+        /// which asserts, and waits for it.
+        unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
+            // SAFETY: the system passes the exception being dispatched.
+            unsafe { report_unhandled(info) };
+            let reporter = std::thread::spawn(|| {
+                // SAFETY: the breakpoint is the point.
+                unsafe { std::arch::asm!("int3") };
+            });
+            let _ = reporter.join();
+            EXCEPTION_CONTINUE_SEARCH
+        }
+        log_crashes_to(log.into());
+        // SAFETY: a filter that lives as long as the process.
+        unsafe { SetUnhandledExceptionFilter(Some(filter)) };
+        // SAFETY: none: the fault is the point.
+        unsafe { std::arch::asm!("mov dword ptr [{}], 1", in(reg) 0x10usize) };
+    }
+
+    #[test]
+    fn a_crash_reporter_that_crashes_does_not_replace_the_crash() {
+        let log = std::env::temp_dir().join(format!("larp-crash-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "crash::tests::crashing_child", "--nocapture"])
+            .env(CRASH_LOG, &log)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        assert_eq!(status.code().map(|c| c as u32), Some(0xC000_0005), "{text}");
+        let entries: Vec<&str> = text.split("unix time ").skip(1).collect();
+        assert_eq!(entries.len(), 2, "{text}");
+        assert!(entries[0].contains("unhandled exception 0xc0000005") && !entries[0].contains("not the cause"), "{text}");
+        assert!(entries[1].contains("unhandled exception 0x80000003"), "{text}");
+        assert!(entries[1].contains("already ending on 0xc0000005"), "{text}");
+    }
 
     #[repr(C, align(8))]
     struct ThrowStorage([u8; 128]);

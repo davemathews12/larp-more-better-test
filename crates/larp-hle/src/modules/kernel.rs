@@ -319,7 +319,12 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
             type Filter = extern "system" fn(*const c_void) -> i32;
             // SAFETY: the title registered this filter.
             let filter: Filter = unsafe { std::mem::transmute(filter) };
-            filter(info)
+            let answer = filter(info);
+            const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
+            if answer == EXCEPTION_CONTINUE_EXECUTION {
+                host::crash_went_on();
+            }
+            answer
         }
     }
 }
@@ -623,6 +628,10 @@ mod host {
     pub(super) fn report_unhandled(info: *const c_void) {
         // SAFETY: the system's exception pointers, passed to the filter.
         unsafe { larp_loader::report_unhandled(info.cast()) };
+    }
+
+    pub(super) fn crash_went_on() {
+        larp_loader::crash_went_on();
     }
 
     pub(super) fn note_title_output(line: &str) {
