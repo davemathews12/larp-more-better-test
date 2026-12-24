@@ -602,6 +602,15 @@ fn one_bit_off(is: u64, right: u64) -> Option<u32> {
     (wrong.is_power_of_two() && (32..47).contains(&wrong.trailing_zeros())).then(|| wrong.trailing_zeros())
 }
 
+/// The bit that alone keeps `value` from being an address of a program
+/// (48 to 62), and the address it is without it. The processor refuses such
+/// an address without saying it: Windows reports all ones.
+fn one_high_bit_set(value: u64) -> Option<(u32, u64)> {
+    let high = value >> 47 << 47;
+    let bit = high.trailing_zeros();
+    (high.is_power_of_two() && (48..63).contains(&bit)).then_some((bit, value ^ high))
+}
+
 /// Whether `code` starts with a `call rel32` or a `push` of a general
 /// register: the one address either writes is `rsp - 8`.
 fn writes_below_rsp(code: &[u8]) -> bool {
@@ -612,10 +621,19 @@ fn writes_below_rsp(code: &[u8]) -> bool {
 /// access violation wrong (larp-more-better#546, #503): the instruction
 /// can only write at `rsp - 8` and the address is one bit off it, or a
 /// register the access went through is one bit off a pointer in the memory
-/// another register points at, where the program had it from.
+/// another register points at, where the program had it from. Or the address
+/// was none at all, and a register has one bit too many for an address that
+/// is there (#758: bit 61 in thirteen crashes of one PC, in the title, the
+/// layer, D3D12Core and the driver).
 fn hardware_hint(address: u64, write: bool, code: &[u8], rsp: u64, registers: &[(&str, u64)]) -> Option<String> {
     const SAYS: &str = "a program seldom does this, a processor or memory that is not stable does: \
          try without overclock, undervolt and EXPO/XMP, and with the newest BIOS";
+    if address == u64::MAX {
+        return registers.iter().find_map(|&(name, value)| {
+            let (bit, right) = one_high_bit_set(value).filter(|&(_, right)| readable(right as usize, 8))?;
+            Some(format!("one bit off: {name} has {value:#x}, there is memory at {right:#x}, bit {bit} is wrong; {SAYS}"))
+        });
+    }
     if write && writes_below_rsp(code) {
         let right = rsp.wrapping_sub(8);
         let bit = one_bit_off(address, right)?;
@@ -1249,6 +1267,27 @@ mod tests {
         // Low bits (offsets, tags) and those past the address space say nothing.
         assert_eq!(one_bit_off(0x1000, 0x1010), None);
         assert_eq!(one_bit_off(1 << 63 | 0x1000, 0x1000), None);
+    }
+
+    /// The crashes of #758: Windows reports all ones for an address with a
+    /// high bit set, the register has it.
+    #[test]
+    fn a_register_with_one_high_bit_too_many_is_said() {
+        let target = Box::new(0u64);
+        let right = std::ptr::from_ref(&*target) as u64;
+        let hint = |registers: &[(&str, u64)]| hardware_hint(u64::MAX, false, &[0x48, 0x8b, 0x00], 0, registers);
+        let said = hint(&[("rcx", right), ("rax", right | 1 << 61)]).expect("one bit off");
+        assert!(said.contains("rax has") && said.contains("bit 61") && said.contains(&format!("at {right:#x},")), "{said}");
+        // No memory at the address without the bit, two bits, the right
+        // address, a small number, a kernel address, and a fault elsewhere.
+        for other in [1 << 61, 1 << 61 | 0x23, right | 3 << 60, right, 0x35, 0xffff_8000_0000_1000] {
+            assert_eq!(hint(&[("rax", other)]), None, "{other:#x}");
+        }
+        assert_eq!(hardware_hint(0x10, false, &[0x48, 0x8b, 0x00], 0, &[("rax", right | 1 << 61)]), None);
+
+        assert_eq!(one_high_bit_set(0x2000_0001_18c5_7aa8), Some((61, 0x1_18c5_7aa8)));
+        assert_eq!(one_high_bit_set(0x2000_7ffb_7fb7_6078), Some((61, 0x7ffb_7fb7_6078)));
+        assert_eq!(one_high_bit_set(0x8000_0000_4580_0018), None);
     }
 
     #[test]

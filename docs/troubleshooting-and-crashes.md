@@ -69,6 +69,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 ### F. `one bit off` in `crashes.log`
 - **Meaning:** The address the game crashed on differs by one bit from the only right one. A bug in a program seldom does that. A processor or memory that is not stable does, also where other games run fine.
+- **The same bit in several crashes:** points at the memory: a module, its slot or its settings. Test the modules one at a time.
 - **What to try:** Run without any CPU, memory or GPU overclock or undervolt (including EXPO/XMP and PBO), install the newest BIOS, then test the memory (for example with MemTest86).
 
 ---
