@@ -25592,7 +25592,10 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 /// before them say (`HostList::note_op`, `HostList::note_program`: with
 /// device-removed data on).
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+    // `ResourceBarrier`, and `Barrier` of the enhanced barriers.
+    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
+        matches!(*op, D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER | D3D12_AUTO_BREADCRUMB_OP_BARRIER)
+    };
     let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
@@ -25617,6 +25620,36 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+#[cfg(test)]
+mod in_flight_tests {
+    use super::*;
+
+    #[test]
+    fn a_stopped_lists_commands_are_those_between_barriers_of_either_kind() {
+        const MARK: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
+        const DISPATCH: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_DISPATCH;
+        for barrier in [D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER, D3D12_AUTO_BREADCRUMB_OP_BARRIER] {
+            // Two dispatches, a barrier, two that may overlap, a barrier, one more.
+            let history = [
+                MARK, DISPATCH, MARK, DISPATCH, barrier, MARK, DISPATCH, MARK, DISPATCH, barrier, MARK, DISPATCH,
+            ];
+            let markers: Vec<(u32, String)> =
+                [0u32, 2, 5, 7, 10].iter().zip(["a", "b", "c", "d", "e"]).map(|(&at, n)| (at, n.to_owned())).collect();
+            // Stopped at either of the two, or at the barrier that waits for them.
+            for done in [6, 8] {
+                assert_eq!(
+                    in_flight(&history, &markers, done),
+                    ", commands 5..9 between its barriers:; command 6 (op 6): c; command 8 (op 6): d",
+                    "{barrier:?}, stopped at {done}"
+                );
+            }
+            let text = in_flight(&history, &markers, 9);
+            assert!(text.starts_with(", commands 5..10 ") && text.contains(": c;") && text.contains(": d;"), "{text}");
+            assert!(!text.contains(": b") && !text.contains(": e"), "{text}");
+        }
+    }
 }
 
 pub(crate) fn transition(
