@@ -620,11 +620,80 @@ pub fn parse_pipelines_in_flight(text: &str) -> Vec<String> {
     hashes
 }
 
+/// The error `larp.exe` ended with (`Error: ...` in `logs/play.log.err`), and
+/// what caused it where the log says so.
+fn start_error(log: &str) -> Option<String> {
+    let lines: Vec<&str> = log.lines().map(str::trim).collect();
+    let at = lines.iter().rposition(|l| l.starts_with("Error: "))?;
+    let error = lines[at]["Error: ".len()..].trim();
+    let cause = lines[at..]
+        .iter()
+        .position(|l| *l == "Caused by:")
+        .and_then(|c| {
+            lines[at + c + 1..]
+                .iter()
+                .take_while(|l| !l.is_empty())
+                .last()
+        })
+        // `0: the cause`, where there is more than one.
+        .map(|l| {
+            l.split_once(": ")
+                .filter(|(n, _)| n.parse::<u32>().is_ok())
+                .map_or(*l, |(_, c)| c)
+        });
+    match cause {
+        _ if error.is_empty() => None,
+        Some(cause) => Some(format!("{error}: {cause}")),
+        None => Some(error.to_owned()),
+    }
+}
+
+/// Why a game that ended with exit code 1 did not start: the files this
+/// launch's health check missed (`logs/system.log`) and the error
+/// `larp.exe` ended with. None if neither log says.
+fn why_not_started(root: &Path) -> Option<String> {
+    let log = |name: &str| {
+        inside(root, Path::new(name))
+            .and_then(|p| read(&p, 4 << 20))
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default()
+    };
+    let system = log("logs/system.log");
+    let missing = system
+        .lines()
+        .find_map(|l| l.strip_prefix("check[game.files] Critical: "));
+    let error = start_error(&log("logs/play.log.err"));
+    let mut why = Vec::new();
+    if let Some(missing) = missing {
+        why.push(format!("{}.", missing.trim()));
+    }
+    // The title is a 64-bit program (`larp_pe`'s check of the image).
+    let wrong_program = error.as_deref().is_some_and(|e| e.contains("found Pe32"));
+    if wrong_program {
+        why.push(
+            "The game program in that folder is 32-bit, so it is not the Xbox Series one."
+                .to_owned(),
+        );
+    } else if let Some(error) = &error {
+        why.push(format!(
+            "The game did not start: {}.",
+            error.trim_end_matches('.')
+        ));
+    }
+    if missing.is_some() || wrong_program {
+        why.push(
+            "Choose the folder that holds the whole game, or copy the game files again.".to_owned(),
+        );
+    }
+    (!why.is_empty()).then(|| why.join(" "))
+}
+
 /// Decode a non-zero game exit code and inspect `logs/pipelines-in-flight.txt`
 /// to produce an actionable recovery card for Stage 2 UI.
 pub fn decode_crash(exit_code: i32, root: &Path) -> CrashDiagnosis {
     let code = exit_code as u32;
     let code_hex = format!("0x{code:08X}");
+    let not_started = (code == 1).then(|| why_not_started(root)).flatten();
 
     let faulting_pipelines = inside(root, Path::new("logs/pipelines-in-flight.txt"))
         .ok()
@@ -658,6 +727,12 @@ pub fn decode_crash(exit_code: i32, root: &Path) -> CrashDiagnosis {
             "CPU Instruction Set Mismatch (0xC000001D)".to_string(),
             "An illegal CPU instruction was encountered (commonly launching bin\\larp-znver5.exe directly on an Intel or non-Zen 5 CPU). Launch through larp-launcher.exe or switch to the universal x86-64-v3 binary (bin\\larp.exe).".to_string(),
             vec![CrashAction::SwitchToV3Cpu, CrashAction::CreateBugReport],
+        ),
+        // Neither the shader cache nor the settings are at fault here.
+        1 if not_started.is_some() => (
+            format!("The game could not start ({code_hex})"),
+            not_started.unwrap_or_default(),
+            vec![CrashAction::CreateBugReport],
         ),
         0x4E4F4350 => (
             "Unsupported CPU (NOCP / Missing AVX2+FMA)".to_string(),
@@ -1158,6 +1233,65 @@ mod tests {
             "0ae87df57872cddb,a9f81cb27f8acf70"
         );
         assert_eq!(saved.overrides["LARP_CPU_VARIANT"], "x86-64-v3");
+        Ok(())
+    }
+
+    #[test]
+    fn exit_code_1_says_why_the_game_did_not_start() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        fs::create_dir_all(root.join("logs"))?;
+
+        // Nothing to go by: as before.
+        let plain = decode_crash(1, root);
+        assert!(
+            plain.title.contains("exited unexpectedly"),
+            "{}",
+            plain.title
+        );
+        assert!(plain.actions.contains(&CrashAction::ClearShaderCache));
+
+        // The logs of issue #798: another game's folder.
+        fs::write(
+            root.join("logs/system.log"),
+            "check[game.files] Critical: Game folder is missing Bink2Scarlett.dll, XboxBvhBuilder.dll\n\
+             check[game.build] Warning: Unsupported game build\n",
+        )?;
+        fs::write(
+            root.join("logs/play.log.err"),
+            "2026-12-24T21:28:30Z  INFO larp::run: Settings pipeline\n\
+             Error: unsupported image: expected PE32+, found Pe32\n",
+        )?;
+        let wrong = decode_crash(1, root);
+        assert_eq!(wrong.title, "The game could not start (0x00000001)");
+        assert_eq!(
+            wrong.summary,
+            "Game folder is missing Bink2Scarlett.dll, XboxBvhBuilder.dll. The game program in that folder is \
+             32-bit, so it is not the Xbox Series one. Choose the folder that holds the whole game, or \
+             copy the game files again."
+        );
+        assert_eq!(wrong.actions, [CrashAction::CreateBugReport]);
+
+        // All files there: the error itself, with its cause.
+        fs::write(
+            root.join("logs/system.log"),
+            "check[game.files] Ok: Game files present\n",
+        )?;
+        fs::write(
+            root.join("logs/play.log.err"),
+            "Error: opening the title\n\nCaused by:\n    0: reading the image\n    1: Access is denied. (os error 5)\n",
+        )?;
+        assert_eq!(
+            decode_crash(1, root).summary,
+            "The game did not start: opening the title: Access is denied. (os error 5)."
+        );
+
+        // Another exit code keeps its own card.
+        assert!(
+            decode_crash(0xC0000005u32 as i32, root)
+                .title
+                .contains("Access Violation")
+        );
         Ok(())
     }
 
